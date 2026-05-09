@@ -1,0 +1,296 @@
+`timescale 1ns/1ps
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+// ================== TRANSACTION ==================
+class fifo_txn extends uvm_sequence_item;
+    rand bit wr_en, rd_en;
+    rand bit [7:0] din;
+    bit [7:0] dout;
+
+    `uvm_object_utils(fifo_txn)
+
+    function new(string name="fifo_txn");
+        super.new(name);
+    endfunction
+endclass
+
+// ================== SEQUENCE ==================
+class fifo_seq extends uvm_sequence #(fifo_txn);
+    `uvm_object_utils(fifo_seq)
+
+    function new(string name="fifo_seq");
+        super.new(name);
+    endfunction
+
+    task body();
+        fifo_txn tx;
+        repeat (50) begin
+            tx = fifo_txn::type_id::create("tx");
+            start_item(tx);
+            assert(tx.randomize() with {wr_en != rd_en;});
+            finish_item(tx);
+        end
+    endtask
+endclass
+
+// ================== SEQUENCER ==================
+class fifo_sequencer extends uvm_sequencer #(fifo_txn);
+    `uvm_component_utils(fifo_sequencer)
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+endclass
+
+// ================== DRIVER ==================
+class fifo_driver extends uvm_driver #(fifo_txn);
+    `uvm_component_utils(fifo_driver)
+
+    virtual fifo_if vif;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        if(!uvm_config_db#(virtual fifo_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "No interface")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+
+    fifo_txn tx;
+
+    // initialize
+    vif.wr_en <= 0;
+    vif.rd_en <= 0;
+    vif.din   <= 0;
+
+    forever begin
+
+        seq_item_port.get_next_item(tx);
+
+        @(posedge vif.clk);
+
+        // drive for ONE cycle only
+        vif.wr_en <= tx.wr_en;
+        vif.rd_en <= tx.rd_en;
+        vif.din   <= tx.din;
+
+        @(posedge vif.clk);
+
+        // clear after one cycle
+        vif.wr_en <= 0;
+        vif.rd_en <= 0;
+        vif.din   <= 0;
+
+        seq_item_port.item_done();
+
+    end
+  endtask
+endclass
+
+// ================== MONITOR ==================
+class fifo_monitor extends uvm_monitor;
+    `uvm_component_utils(fifo_monitor)
+
+    virtual fifo_if vif;
+    uvm_analysis_port #(fifo_txn) ap;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        ap = new("ap", this);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        if(!uvm_config_db#(virtual fifo_if)::get(this, "", "vif", vif))
+            `uvm_fatal("NOVIF", "No interface")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+
+        fifo_txn tx;
+
+        forever begin
+
+            @(posedge vif.clk);
+
+            // Skip reset cycle
+            if(vif.rst)
+                continue;
+
+            tx = fifo_txn::type_id::create("tx");
+
+            tx.wr_en = vif.wr_en;
+            tx.rd_en = vif.rd_en;
+            tx.din   = vif.din;
+
+            // IMPORTANT FIX:
+            // FIFO gives dout one cycle later
+            if(vif.rd_en) begin
+                @(posedge vif.clk);
+                tx.dout = vif.dout;
+            end
+
+            ap.write(tx);
+
+        end
+    endtask
+endclass
+
+// ================== AGENT ==================
+class fifo_agent extends uvm_agent;
+    `uvm_component_utils(fifo_agent)
+
+    fifo_driver drv;
+    fifo_monitor mon;
+    fifo_sequencer seqr;
+
+    uvm_active_passive_enum is_active = UVM_ACTIVE;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+
+        if (is_active == UVM_ACTIVE) begin
+            drv  = fifo_driver::type_id::create("drv", this);
+            seqr = fifo_sequencer::type_id::create("seqr", this);
+        end
+
+        mon = fifo_monitor::type_id::create("mon", this);
+    endfunction
+
+    function void connect_phase(uvm_phase phase);
+        if (is_active == UVM_ACTIVE)
+            drv.seq_item_port.connect(seqr.seq_item_export);
+    endfunction
+endclass
+
+class fifo_scoreboard extends uvm_component;
+
+    `uvm_component_utils(fifo_scoreboard)
+
+    uvm_analysis_imp #(fifo_txn, fifo_scoreboard) imp;
+
+    bit [7:0] model_q[$];
+    bit [7:0] expected_dout;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+        imp = new("imp", this);
+    endfunction
+
+    function void write(fifo_txn tx);
+
+    // WRITE
+    if (tx.wr_en)
+        model_q.push_back(tx.din);
+
+    // READ
+    if (tx.rd_en) begin
+
+        if (model_q.size() > 0) begin
+
+            expected_dout = model_q.pop_front();
+
+            if (expected_dout == tx.dout)
+                `uvm_info("FIFO",
+                    $sformatf("MATCH exp=%0d got=%0d",
+                    expected_dout, tx.dout),
+                    UVM_LOW)
+
+            else
+                `uvm_error("FIFO",
+                    $sformatf("MISMATCH exp=%0d got=%0d",
+                    expected_dout, tx.dout))
+        end
+    end
+
+endfunction
+endclass
+ //============= ENV ==================
+class fifo_env extends uvm_env;
+    `uvm_component_utils(fifo_env)
+
+    fifo_agent agt;
+    fifo_scoreboard sb;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        agt = fifo_agent::type_id::create("agt", this);
+        sb  = fifo_scoreboard::type_id::create("sb", this);
+    endfunction
+
+    function void connect_phase(uvm_phase phase);
+        agt.mon.ap.connect(sb.imp);
+    endfunction
+endclass
+
+// ================== TEST ==================
+class fifo_test extends uvm_test;
+    `uvm_component_utils(fifo_test)
+
+    fifo_env env;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        env = fifo_env::type_id::create("env", this);
+    endfunction
+
+    task run_phase(uvm_phase phase);
+        fifo_seq seq;
+
+        phase.raise_objection(this);
+
+        seq = fifo_seq::type_id::create("seq");
+        seq.start(env.agt.seqr);
+
+        #500;
+        phase.drop_objection(this);
+    endtask
+endclass
+
+// ================== TOP ==================
+module top;
+
+    bit clk = 0;
+    always #5 clk = ~clk;
+
+    fifo_if vif(clk);
+
+    fifo dut (
+        .clk(clk),
+        .rst(vif.rst),
+        .wr_en(vif.wr_en),
+        .rd_en(vif.rd_en),
+        .din(vif.din),
+        .dout(vif.dout)
+    );
+
+    // reset
+    initial begin
+        vif.rst = 1;
+        #10 vif.rst = 0;
+    end
+
+    // UVM start at time 0
+    initial begin
+        $dumpfile("dump.vcd");
+        $dumpvars(0, top);
+
+        uvm_config_db#(virtual fifo_if)::set(null, "*", "vif", vif);
+
+        run_test("fifo_test");
+    end
+
+endmodule
